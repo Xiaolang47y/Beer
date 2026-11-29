@@ -4,7 +4,7 @@
 Build script for Beer - package as executable with PyInstaller.
 
 Use ``python3 build.py`` for a single executable and ``python3 build.py
---appimage`` (or ``bash build_appimage.sh``) to create the V1.3 AppImage.
+--appimage`` (or ``bash build_appimage.sh``) to create the V1.3.2 AppImage.
 """
 
 import argparse

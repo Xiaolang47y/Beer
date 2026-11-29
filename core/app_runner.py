@@ -89,12 +89,60 @@ class _Session:
 
 
 _session = None
+_current_process = None
+_pending_signal = None
+
+
+def _stdout_is_tty():
+    stream = sys.stdout or sys.stderr
+    try:
+        return bool(stream is not None and stream.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_group(process):
+    """Ask the child process group to exit, escalating when necessary."""
+    pgid = process.pid
+    for sig, timeout in (
+        (signal.SIGINT, 3.0),
+        (signal.SIGTERM, 2.0),
+        (signal.SIGKILL, 1.0),
+    ):
+        if process.poll() is not None and not _group_alive(pgid):
+            return
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            # Reap the direct child so it does not look like a live zombie
+            # while we check whether any game processes are left.
+            process.poll()
+            if process.poll() is not None and not _group_alive(pgid):
+                return
+            time.sleep(0.05)
 
 
 def _handle_signal(signum, _frame):
-    if _session is not None:
-        _session.record()
-    raise SystemExit(128 + signum)
+    global _pending_signal
+    _pending_signal = signum
+    if _current_process is None:
+        # Nothing to forward to yet; stop cleanly.
+        if _session is not None:
+            _session.record()
+        raise SystemExit(128 + signum)
 
 
 def _install_signal_handlers():
@@ -109,28 +157,68 @@ def _install_signal_handlers():
 
 
 def _spawn(command, cwd=None, env=None):
+    global _current_process, _pending_signal
     if not command:
         return 2
+
+    _pending_signal = None
+    inherit_output = _stdout_is_tty()
     log_handle = None
+    if not inherit_output:
+        try:
+            path = os.path.expanduser('~/.local/share/Beer/runner.log')
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            log_handle = open(path, 'a', encoding='utf-8', errors='replace')
+        except OSError:
+            log_handle = None
+
+    popen_kwargs = {
+        'cwd': cwd or None,
+        'env': env,
+        'stdout': None if inherit_output else log_handle,
+        'stderr': None if inherit_output else subprocess.STDOUT,
+    }
     try:
-        path = os.path.expanduser('~/.local/share/Beer/runner.log')
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        log_handle = open(path, 'a', encoding='utf-8', errors='replace')
-    except OSError:
-        log_handle = None
-    try:
-        process = subprocess.Popen(
-            command, cwd=cwd or None, env=env,
-            stdout=log_handle, stderr=subprocess.STDOUT,
-        )
+        try:
+            # A dedicated process group lets us forward Ctrl+C reliably.
+            process = subprocess.Popen(
+                command, process_group=0, **popen_kwargs
+            )
+        except TypeError:
+            process = subprocess.Popen(
+                command, start_new_session=True, **popen_kwargs
+            )
     except (OSError, ValueError) as exc:
         _log(f'Failed to start command: {exc}')
         if log_handle is not None:
             log_handle.close()
         return 127
-    code = process.wait()
-    if log_handle is not None:
-        log_handle.close()
+
+    _current_process = process
+    pgid = process.pid
+    code = 128 + int(_pending_signal or signal.SIGTERM)
+    try:
+        while True:
+            try:
+                code = process.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if _pending_signal is not None:
+                    _terminate_group(process)
+                    try:
+                        code = process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        code = 128 + _pending_signal
+                    break
+        if _pending_signal is not None and _group_alive(pgid):
+            _terminate_group(process)
+    finally:
+        _current_process = None
+        if log_handle is not None:
+            log_handle.close()
+
+    if code is not None and code < 0:
+        code = 128 - code
     return code
 
 
