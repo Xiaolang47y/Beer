@@ -24,6 +24,7 @@ from core.runtime_utils import (
     migrate_prefix,
     prefix_needs_migration,
     wine_binary_for,
+    wineserver_binary_for,
 )
 
 
@@ -111,13 +112,47 @@ def _group_alive(pgid):
         return True
 
 
+def _shutdown_wine(prefix, runtime):
+    """Stop every Wine process that belongs to an application prefix."""
+    if not prefix or not runtime:
+        return False
+    if runtime.get('type') not in ('proton', 'wine'):
+        return False
+    binary = wineserver_binary_for(runtime)
+    if not binary:
+        return False
+    env = os.environ.copy()
+    data_path = os.path.expanduser(prefix)
+    if runtime.get('type') == 'proton':
+        env['STEAM_COMPAT_DATA_PATH'] = data_path
+        env['WINEPREFIX'] = os.path.join(data_path, 'pfx')
+    else:
+        env['WINEPREFIX'] = data_path
+    for arguments in (['-k'], ['-w']):
+        try:
+            subprocess.run(
+                [binary] + arguments, env=env, timeout=5,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return True
+
+
+def _terminate_child(process, prefix='', runtime=None):
+    """Stop a game cleanly, including Wine processes in other groups."""
+    _shutdown_wine(prefix, runtime)
+    _terminate_group(process)
+
+
 def _terminate_group(process):
     """Ask the child process group to exit, escalating when necessary."""
     pgid = process.pid
+    # SIGINT makes Proton's Python launcher print a KeyboardInterrupt
+    # traceback, so a polite SIGTERM is used first.
     for sig, timeout in (
-        (signal.SIGINT, 3.0),
-        (signal.SIGTERM, 2.0),
-        (signal.SIGKILL, 1.0),
+        (signal.SIGTERM, 3.0),
+        (signal.SIGKILL, 2.0),
     ):
         if process.poll() is not None and not _group_alive(pgid):
             return
@@ -156,7 +191,7 @@ def _install_signal_handlers():
             pass
 
 
-def _spawn(command, cwd=None, env=None):
+def _spawn(command, cwd=None, env=None, prefix='', runtime=None):
     global _current_process, _pending_signal
     if not command:
         return 2
@@ -197,6 +232,7 @@ def _spawn(command, cwd=None, env=None):
     _current_process = process
     pgid = process.pid
     code = 128 + int(_pending_signal or signal.SIGTERM)
+    handled_signal = False
     try:
         while True:
             try:
@@ -204,14 +240,15 @@ def _spawn(command, cwd=None, env=None):
                 break
             except subprocess.TimeoutExpired:
                 if _pending_signal is not None:
-                    _terminate_group(process)
+                    _terminate_child(process, prefix, runtime)
+                    handled_signal = True
                     try:
                         code = process.wait(timeout=2)
                     except subprocess.TimeoutExpired:
                         code = 128 + _pending_signal
                     break
-        if _pending_signal is not None and _group_alive(pgid):
-            _terminate_group(process)
+        if _pending_signal is not None and not handled_signal:
+            _terminate_child(process, prefix, runtime)
     finally:
         _current_process = None
         if log_handle is not None:
@@ -222,7 +259,8 @@ def _spawn(command, cwd=None, env=None):
     return code
 
 
-def _run_and_record(app_id, command, cwd=None, env=None):
+def _run_and_record(app_id, command, cwd=None, env=None, prefix='',
+                    runtime=None):
     global _session
     session = _Session(app_id)
     _session = session
@@ -230,7 +268,9 @@ def _run_and_record(app_id, command, cwd=None, env=None):
     _log('Launching {}: {}'.format(app_id, ' '.join(command)))
     _install_signal_handlers()
     try:
-        code = _spawn(command, cwd=cwd, env=env)
+        code = _spawn(
+            command, cwd=cwd, env=env, prefix=prefix, runtime=runtime
+        )
     finally:
         session.record()
         _session = None
@@ -256,7 +296,13 @@ def record_app(app_id, command):
     work_dir = os.path.expanduser(app.get('run_directory', '') or '')
     if work_dir and not os.path.isdir(work_dir):
         work_dir = ''
-    return _run_and_record(app['app_id'], command, cwd=work_dir)
+    _runtime_type, prefix, _legacy = app_prefix_info(config, app)
+    runtime_path = app.get('proton_path', '')
+    runtime = detect_runtime(runtime_path) if runtime_path else None
+    return _run_and_record(
+        app['app_id'], command, cwd=work_dir,
+        prefix=prefix, runtime=runtime,
+    )
 
 
 def run_app(app_id):
@@ -360,7 +406,10 @@ def run_app(app_id):
     )
     if work_dir and not os.path.isdir(work_dir):
         work_dir = os.path.dirname(exe_path)
-    return _run_and_record(app['app_id'], command, cwd=work_dir, env=env)
+    return _run_and_record(
+        app['app_id'], command, cwd=work_dir, env=env,
+        prefix=prefix, runtime=runtime,
+    )
 
 
 def cli_main(argv):

@@ -443,6 +443,15 @@ def migrate_prefix(legacy_path, target_path, mode='move'):
         return False
 
 
+def wineserver_binary_for(runtime):
+    """Return the wineserver binary that belongs to a runtime."""
+    wine_binary = wine_binary_for(runtime)
+    if not wine_binary:
+        return None
+    candidate = os.path.join(os.path.dirname(wine_binary), 'wineserver')
+    return candidate if os.path.isfile(candidate) else None
+
+
 def wine_binary_for(runtime):
     """Return the Wine binary used internally by a Proton/Wine runtime."""
     if not runtime:
